@@ -353,6 +353,10 @@ class RefVisitor(ast.NodeVisitor):
     def __init__(self, rules):
         self.rules = rules
         self.name_to_module = {}
+        # Maps a local name bound by `from mod import func [as alias]` to the
+        # ORIGINAL function name, so a rename like `from numpy import load as x`
+        # still resolves x(...) back to numpy.load.
+        self.name_to_symbol = {}
         self.findings = []
         self.node_count = 0  # counts visited AST nodes
         self._call_nodes = set()  # prevent double reporting of call targets
@@ -386,6 +390,9 @@ class RefVisitor(ast.NodeVisitor):
                 local = alias.asname or alias.name
                 # Keep alias/module mapping for later call resolution
                 self.name_to_module[local] = base
+                # Remember the original symbol name so a bare `local(...)` call
+                # resolves to base.<original> even when the import was renamed.
+                self.name_to_symbol[local] = alias.name
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute):
@@ -461,6 +468,13 @@ class RefVisitor(ast.NodeVisitor):
         parts = _dotted_parts(node)
         if not parts:
             return None, None, None
+
+        # Bare `local(...)` from `from mod import func [as local]`: the local name
+        # stands in for the function, so recover the real module + function here.
+        if len(parts) == 1 and parts[0] in self.name_to_symbol:
+            mod = self.name_to_module[parts[0]]
+            func = self.name_to_symbol[parts[0]]
+            return mod, func, f"{mod}.{func}"
 
         # De-alias the root if we tracked it (e.g., "t" -> "torch")
         root = parts[0]
@@ -572,19 +586,25 @@ def scan_tokens_fallback(src: str, path: Path, rules: dict) -> list[dict]:
         )
 
     # Stream tokens (NO splitlines(), NO list())
+    # Set when tokenization aborts mid-stream (unterminated string, bad dedent,
+    # etc.); everything past the choke point is invisible to this pass, so we
+    # top up with the regex fallback at the end.
+    tok_failed = False
     try:
         reader = io.StringIO(src).readline
         tok_iter = tokenize.generate_tokens(reader)
-        
-        # We must wrap the iteration too, as tokenize.generate_tokens is a generator 
+
+        # We must wrap the iteration too, as tokenize.generate_tokens is a generator
         # that can raise IndentationError during next()
         def wrapped_tok_iter():
+            nonlocal tok_failed
             try:
                 for t in tok_iter:
                     yield t
             except (tokenize.TokenError, IndentationError, SyntaxError):
-                # If tokenization fails (e.g. indentation issues in templates),
-                # this generator will stop, and we'll handle it in the loop below.
+                # Tokenization failed partway; flag it so the caller escalates
+                # to the regex pass to recover sinks below the failure point.
+                tok_failed = True
                 return
 
         gen = wrapped_tok_iter()
@@ -826,7 +846,19 @@ def scan_tokens_fallback(src: str, path: Path, rules: dict) -> list[dict]:
                 push_tok(t1)
                 break
 
-    return [{"file": str(path), **f} for f in findings]
+    results = [{"file": str(path), **f} for f in findings]
+
+    # Tokenizer aborted mid-stream: recover whatever lies past the failure point
+    # with the regex pass, merging only the sinks this pass could not reach.
+    if tok_failed:
+        seen = {(f["qualified_name"], f["lineno"], f["kind"]) for f in findings}
+        for f in scan_regex_fallback(src, path, rules):
+            key = (f.get("qualified_name"), f.get("lineno"), f.get("kind"))
+            if key not in seen:
+                seen.add(key)
+                results.append(f)
+
+    return results
 
 def scan_regex_fallback(src: str, path: Path, rules: dict) -> list[dict]:
     """
@@ -1028,9 +1060,13 @@ def main():
         global _win_handler_ref
         _win_handler_ref = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)(win_handler)
         ctypes.windll.kernel32.SetConsoleCtrlHandler(_win_handler_ref, True)
-    rules = DEFAULT_RULES
     if args.rules_file:
         rules = load_rules_json(args.rules_file)
+    else:
+        # Default to the bundled rules.json (120+ libs) so an out-of-box scan
+        # matches the README; fall back to the minimal built-in set if missing.
+        bundled = Path(__file__).with_name("rules.json")
+        rules = load_rules_json(str(bundled)) if bundled.is_file() else DEFAULT_RULES
 
     root = Path(args.path).resolve()
     skip_dirs = {d.strip() for d in args.skip_dirs.split(",") if d.strip()}
